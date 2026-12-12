@@ -65,6 +65,7 @@ fn live_microphone_reaches_rust_tinyasr_without_storing_audio() -> Result<(), St
         Arc::new(|| {}),
         Arc::new(CaptureMonitor::default()),
         None,
+        true,
     )?;
     let started = Instant::now();
     let mut processed_pcm = false;

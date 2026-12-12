@@ -218,6 +218,7 @@ fn publish_audio(
 #[cfg(test)]
 mod tests {
     use super::{DeviceTrait, HostTrait, SampleFormat, Stream, StreamConfig, StreamTrait};
+    use iris_live_stt_client_core::ClientHandle;
     use std::{
         sync::{
             Arc,
@@ -246,32 +247,37 @@ mod tests {
             .map_err(|error| error.to_string())
     }
 
-    #[test]
-    fn preview_updates_levels_without_sending_pcm_to_the_asr_session() -> Result<(), String> {
-        use super::{CaptureMonitor, publish_audio};
+    fn test_client(pushes: Arc<AtomicU64>) -> Result<ClientHandle, String> {
         use iris_live_stt_application::{
-            PortError, SettingsPort, SpeechApplication, SpeechEvent, SpeechPort,
+            ModelDescriptor, PortError, SettingsPort, SpeechApplication, SpeechEvent, SpeechPort,
         };
-        use iris_live_stt_client_core::ClientHandle;
-        use iris_live_stt_domain::{
-            language::{LanguageSelection, LanguageTag},
-            settings::Settings,
-        };
-        use iris_live_stt_infrastructure::AudioLevels;
-        use std::sync::atomic::AtomicU64;
+        use iris_live_stt_domain::{language::LanguageTag, settings::Settings};
 
-        struct SilentEngine;
-        impl SpeechPort for SilentEngine {
-            fn models(&self) -> Result<Vec<iris_live_stt_application::ModelDescriptor>, PortError> {
-                Ok(Vec::new())
+        struct TestEngine(Arc<AtomicU64>);
+        impl SpeechPort for TestEngine {
+            fn models(&self) -> Result<Vec<ModelDescriptor>, PortError> {
+                let language = LanguageTag::parse("en")
+                    .map_err(|error| PortError::new(format!("{error:?}")))?;
+                Ok(vec![ModelDescriptor {
+                    id: "en-ru-uk".into(),
+                    label: "Test".into(),
+                    languages: vec![language],
+                }])
             }
             fn languages(&self, _: &str) -> Result<Vec<LanguageTag>, PortError> {
-                Ok(Vec::new())
+                let language = LanguageTag::parse("en")
+                    .map_err(|error| PortError::new(format!("{error:?}")))?;
+                Ok(vec![language])
             }
-            fn start(&mut self, _: &str, _: &LanguageSelection) -> Result<(), PortError> {
+            fn start(
+                &mut self,
+                _: &str,
+                _: &iris_live_stt_domain::language::LanguageSelection,
+            ) -> Result<(), PortError> {
                 Ok(())
             }
             fn push(&mut self, _: &[f32]) -> Result<Vec<SpeechEvent>, PortError> {
+                self.0.fetch_add(1, Ordering::Release);
                 Ok(Vec::new())
             }
             fn finish(&mut self) -> Result<Vec<SpeechEvent>, PortError> {
@@ -291,9 +297,18 @@ mod tests {
             }
         }
 
-        let app = SpeechApplication::new(Box::new(SilentEngine), Box::new(MemorySettings))
+        let app = SpeechApplication::new(Box::new(TestEngine(pushes)), Box::new(MemorySettings))
             .map_err(|error| error.detail)?;
-        let client = ClientHandle::spawn(app).map_err(|error| error.to_string())?;
+        ClientHandle::spawn(app).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn preview_updates_levels_without_sending_pcm_to_the_asr_session() -> Result<(), String> {
+        use super::{CaptureMonitor, publish_audio};
+        use iris_live_stt_infrastructure::AudioLevels;
+
+        let pushes = Arc::new(AtomicU64::new(0));
+        let client = test_client(pushes.clone())?;
         let monitor = CaptureMonitor::default();
         let dispatched = publish_audio(
             &client,
@@ -315,6 +330,62 @@ mod tests {
         assert!((f32::from_bits(monitor.rms.load(Ordering::Acquire)) - 0.3535).abs() < 0.001);
         assert_eq!(monitor.clipped.load(Ordering::Relaxed), 2);
         assert_eq!(monitor.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(pushes.load(Ordering::Acquire), 0);
+        client.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn recognition_capture_dispatches_pcm_to_the_asr_worker() -> Result<(), String> {
+        use super::{CaptureMonitor, publish_audio};
+        use iris_live_stt_application::Intent;
+        use iris_live_stt_domain::{Owner, Phase};
+        use iris_live_stt_infrastructure::AudioLevels;
+        use std::time::Instant;
+
+        let pushes = Arc::new(AtomicU64::new(0));
+        let client = test_client(pushes.clone())?;
+        client
+            .send(Intent::Start(Owner::ActivityLive))
+            .map_err(|error| format!("ASR start rejected: {error:?}"))?;
+        let started = Instant::now();
+        loop {
+            let snapshot = client.snapshot().ok_or("ASR snapshot unavailable")?;
+            if snapshot.phase == Phase::Capturing(Owner::ActivityLive) {
+                break;
+            }
+            if let Some(problem) = snapshot.last_error {
+                return Err(problem);
+            }
+            if started.elapsed() >= Duration::from_secs(2) {
+                return Err("ASR worker did not enter the capture phase".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let monitor = CaptureMonitor::default();
+        let dispatched = publish_audio(
+            &client,
+            &AtomicU64::new(0),
+            &monitor,
+            true,
+            vec![vec![0.25; 1_280]],
+            AudioLevels {
+                peak: 0.25,
+                rms: 0.25,
+                clipped: 0,
+            },
+        );
+        assert_eq!(dispatched, 1, "recognition capture must enqueue PCM");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pushes.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            pushes.load(Ordering::Acquire),
+            1,
+            "ASR worker did not consume the PCM packet"
+        );
+        client.shutdown();
         Ok(())
     }
 
