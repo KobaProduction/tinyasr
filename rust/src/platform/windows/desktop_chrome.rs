@@ -23,6 +23,9 @@ pub struct DesktopChrome<'a> {
     pub monitor: &'a Arc<CaptureMonitor>,
     pub source: Option<&'a AudioSourceInfo>,
     pub capturing: bool,
+    pub preview_input: &'a mut bool,
+    pub previewing: bool,
+    pub microphone_error: &'a mut Option<String>,
     pub updater: &'a mut WindowsUpdater,
     pub downloads: &'a mut ModelDownloads,
 }
@@ -85,17 +88,25 @@ impl DesktopChrome<'_> {
         };
         let chosen = snapshot.settings.microphone_device.as_deref();
         let idle = snapshot.phase == Phase::Idle;
-        let label = chosen.unwrap_or("Системный микрофон");
-        ui.label(if snapshot.settings.locale == Locale::Russian {
+        let monitoring = self.capturing || self.previewing;
+        let russian = snapshot.settings.locale == Locale::Russian;
+        ui.label(if russian {
             "Источник звука"
         } else {
             "Audio input"
         });
+        self.source_picker(ui, chosen, idle && !monitoring);
+        self.preview_control(ui, russian, idle);
+        self.microphone_details(ui, chosen, snapshot.settings.microphone_meter, russian);
+        ui.separator();
+    }
+
+    fn source_picker(&mut self, ui: &mut egui::Ui, chosen: Option<&str>, enabled: bool) {
         ui.horizontal_wrapped(|row| {
-            row.add_enabled_ui(idle, |row| {
+            row.add_enabled_ui(enabled, |row| {
                 egui::ComboBox::from_id_salt("iris-microphone-source")
                     .width(row.available_width().clamp(1.0, 300.0))
-                    .selected_text(label)
+                    .selected_text(chosen.unwrap_or("Системный микрофон"))
                     .truncate()
                     .show_ui(row, |choices| {
                         if choices
@@ -117,61 +128,80 @@ impl DesktopChrome<'_> {
                     });
             });
             if row
-                .button("Обновить")
+                .add_enabled(enabled, egui::Button::new("Обновить"))
                 .on_hover_text("Обновить список микрофонов")
                 .clicked()
             {
                 *self.microphones = MicStream::device_names().unwrap_or_default();
             }
         });
-        self.microphone_details(ui, chosen, snapshot.settings.microphone_meter);
-        ui.separator();
     }
 
-    fn microphone_details(&self, ui: &mut egui::Ui, chosen: Option<&str>, show_meter: bool) {
+    fn preview_control(&mut self, ui: &mut egui::Ui, russian: bool, idle: bool) {
+        let label = match (*self.preview_input, russian) {
+            (true, true) => "Остановить проверку микрофона",
+            (true, false) => "Stop input preview",
+            (false, true) => "Проверить уровни микрофона",
+            (false, false) => "Preview input levels",
+        };
+        if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
+            *self.preview_input = !*self.preview_input;
+            *self.microphone_error = None;
+            if *self.preview_input {
+                self.monitor.reset();
+            } else {
+                self.monitor.clear_levels();
+            }
+        }
+    }
+
+    fn microphone_details(
+        &self,
+        ui: &mut egui::Ui,
+        chosen: Option<&str>,
+        show_meter: bool,
+        russian: bool,
+    ) {
         if let Some(source) = self.source {
             ui.label(format!(
                 "{} · {} Hz · {} ch · {}",
                 source.name, source.rate, source.channels, source.format
             ));
-            let clipped = self.monitor.clipped.load(Ordering::Relaxed);
-            let dropped = self.monitor.dropped.load(Ordering::Relaxed);
-            if clipped > 0 || dropped > 0 {
-                ui.colored_label(
-                    egui::Color32::from_rgb(240, 170, 95),
-                    format!("Clipped samples: {clipped} · Dropped PCM packets: {dropped}"),
-                );
-            }
+            self.capture_warnings(ui);
         } else {
             ui.weak(chosen.unwrap_or(self.microphone_name));
         }
-        if !show_meter {
-            return;
+        if let Some(error) = self.microphone_error.as_deref() {
+            ui.colored_label(egui::Color32::from_rgb(225, 105, 107), error);
         }
-        if !self.capturing {
-            ui.weak(
-                if self
-                    .client
-                    .snapshot()
-                    .is_some_and(|snapshot| snapshot.settings.locale == Locale::Russian)
-                {
-                    "Peak/RMS: уровни звука отображаются во время записи."
+        if !self.previewing && (!show_meter || !self.capturing) {
+            if show_meter && !self.capturing {
+                ui.weak(if russian {
+                    "Уровни отображаются во время записи. Для проверки без диктовки нажмите кнопку выше."
                 } else {
-                    "Peak/RMS: sound levels are displayed during recording."
-                },
-            );
+                    "Levels are shown during recording. Use the preview button above to test without dictation."
+                });
+            }
             return;
         }
-        let level = if self.capturing {
-            f32::from_bits(self.monitor.peak.load(Ordering::Acquire))
-        } else {
-            0.0
-        };
-        let rms = if self.capturing {
-            f32::from_bits(self.monitor.rms.load(Ordering::Acquire))
-        } else {
-            0.0
-        };
+        let level = f32::from_bits(self.monitor.peak.load(Ordering::Acquire));
+        let rms = f32::from_bits(self.monitor.rms.load(Ordering::Acquire));
+        self.render_levels(ui, level, rms);
+    }
+
+    fn capture_warnings(&self, ui: &mut egui::Ui) {
+        let clipped = self.monitor.clipped.load(Ordering::Relaxed);
+        let dropped = self.monitor.dropped.load(Ordering::Relaxed);
+        if clipped > 0 || dropped > 0 {
+            ui.colored_label(
+                egui::Color32::from_rgb(240, 170, 95),
+                format!("Clipped samples: {clipped} · Dropped PCM packets: {dropped}"),
+            );
+        }
+    }
+
+    fn render_levels(&self, ui: &mut egui::Ui, level: f32, rms: f32) {
+        ui.label(format!("Peak {level:.3} · RMS {rms:.3}"));
         if ui.available_width() < 360.0 {
             // Fixed-width meter rows must not force narrow viewports wider.
             ui.label("Peak");

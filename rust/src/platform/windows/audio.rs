@@ -6,7 +6,7 @@ use cpal::{
 };
 use iris_live_stt_application::Intent;
 use iris_live_stt_client_core::ClientHandle;
-use iris_live_stt_infrastructure::PcmResampler;
+use iris_live_stt_infrastructure::{AudioLevels, PcmResampler};
 use std::{
     sync::mpsc::Sender,
     sync::{
@@ -55,6 +55,7 @@ struct CallbackContext {
     errors: Sender<String>,
     wake: Arc<dyn Fn() + Send + Sync>,
     monitor: Arc<CaptureMonitor>,
+    feed_asr: bool,
 }
 
 impl MicStream {
@@ -83,6 +84,7 @@ impl MicStream {
         wake: Arc<dyn Fn() + Send + Sync>,
         monitor: Arc<CaptureMonitor>,
         preferred_device: Option<&str>,
+        feed_asr: bool,
     ) -> Result<Self, String> {
         let device = select_input_device(preferred_device)?;
         let format = device
@@ -105,6 +107,7 @@ impl MicStream {
             errors,
             wake,
             monitor,
+            feed_asr,
         };
         let stream = match format.sample_format() {
             SampleFormat::F32 => build(&device, &config, resampler, callback, |value| value)?,
@@ -157,6 +160,7 @@ where
         errors,
         wake,
         monitor,
+        feed_asr,
     } = callback;
     let error_wake = Arc::clone(&wake);
     let mut last_wake = std::time::Instant::now();
@@ -165,25 +169,10 @@ where
             config,
             move |data: &[T], _| {
                 let (packets, levels) = converter.feed_normalized(data, normalize);
-                monitor.peak.store(levels.peak.to_bits(), Ordering::Release);
-                monitor.rms.store(levels.rms.to_bits(), Ordering::Release);
-                monitor
-                    .clipped
-                    .fetch_add(u64::from(levels.clipped), Ordering::Relaxed);
+                publish_audio(&client, &generation, &monitor, feed_asr, packets, levels);
                 if last_wake.elapsed() >= std::time::Duration::from_millis(40) {
                     last_wake = std::time::Instant::now();
                     wake();
-                }
-                for chunk in packets {
-                    let command = Intent::Audio {
-                        generation: generation.load(Ordering::Acquire),
-                        pcm: chunk,
-                    };
-                    if client.send(command).is_err() {
-                        // Never block a WASAPI callback; count dropped PCM for
-                        // local diagnostics instead of losing the evidence.
-                        monitor.dropped.fetch_add(1, Ordering::Relaxed);
-                    }
                 }
             },
             move |error| {
@@ -193,6 +182,37 @@ where
             None,
         )
         .map_err(|error| error.to_string())
+}
+
+fn publish_audio(
+    client: &ClientHandle,
+    generation: &AtomicU64,
+    monitor: &CaptureMonitor,
+    feed_asr: bool,
+    packets: Vec<Vec<f32>>,
+    levels: AudioLevels,
+) -> usize {
+    monitor.peak.store(levels.peak.to_bits(), Ordering::Release);
+    monitor.rms.store(levels.rms.to_bits(), Ordering::Release);
+    monitor
+        .clipped
+        .fetch_add(u64::from(levels.clipped), Ordering::Relaxed);
+    let mut accepted = 0;
+    if feed_asr {
+        for chunk in packets {
+            let command = Intent::Audio {
+                generation: generation.load(Ordering::Acquire),
+                pcm: chunk,
+            };
+            if client.send(command).is_err() {
+                // Never block a WASAPI callback; count dropped PCM for local diagnostics.
+                monitor.dropped.fetch_add(1, Ordering::Relaxed);
+            } else {
+                accepted += 1;
+            }
+        }
+    }
+    accepted
 }
 
 #[cfg(test)]
@@ -224,6 +244,78 @@ mod tests {
                 None,
             )
             .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn preview_updates_levels_without_sending_pcm_to_the_asr_session() -> Result<(), String> {
+        use super::{CaptureMonitor, publish_audio};
+        use iris_live_stt_application::{
+            PortError, SettingsPort, SpeechApplication, SpeechEvent, SpeechPort,
+        };
+        use iris_live_stt_client_core::ClientHandle;
+        use iris_live_stt_domain::{
+            language::{LanguageSelection, LanguageTag},
+            settings::Settings,
+        };
+        use iris_live_stt_infrastructure::AudioLevels;
+        use std::sync::atomic::AtomicU64;
+
+        struct SilentEngine;
+        impl SpeechPort for SilentEngine {
+            fn models(&self) -> Result<Vec<iris_live_stt_application::ModelDescriptor>, PortError> {
+                Ok(Vec::new())
+            }
+            fn languages(&self, _: &str) -> Result<Vec<LanguageTag>, PortError> {
+                Ok(Vec::new())
+            }
+            fn start(&mut self, _: &str, _: &LanguageSelection) -> Result<(), PortError> {
+                Ok(())
+            }
+            fn push(&mut self, _: &[f32]) -> Result<Vec<SpeechEvent>, PortError> {
+                Ok(Vec::new())
+            }
+            fn finish(&mut self) -> Result<Vec<SpeechEvent>, PortError> {
+                Ok(Vec::new())
+            }
+            fn clear_segment(&mut self) -> Result<(), PortError> {
+                Ok(())
+            }
+        }
+        struct MemorySettings;
+        impl SettingsPort for MemorySettings {
+            fn load(&self) -> Result<Settings, PortError> {
+                Ok(Settings::default())
+            }
+            fn save(&mut self, _: &Settings) -> Result<(), PortError> {
+                Ok(())
+            }
+        }
+
+        let app = SpeechApplication::new(Box::new(SilentEngine), Box::new(MemorySettings))
+            .map_err(|error| error.detail)?;
+        let client = ClientHandle::spawn(app).map_err(|error| error.to_string())?;
+        let monitor = CaptureMonitor::default();
+        let dispatched = publish_audio(
+            &client,
+            &AtomicU64::new(0),
+            &monitor,
+            false,
+            vec![vec![0.25; 1_280]],
+            AudioLevels {
+                peak: 0.5,
+                rms: 0.3535,
+                clipped: 2,
+            },
+        );
+        assert_eq!(dispatched, 0, "preview must not enqueue PCM to ASR");
+        let snapshot = client.snapshot().ok_or("ASR snapshot unavailable")?;
+        assert_eq!(snapshot.phase, iris_live_stt_domain::Phase::Idle);
+        assert!(snapshot.last_error.is_none());
+        assert!((f32::from_bits(monitor.peak.load(Ordering::Acquire)) - 0.5).abs() < 0.001);
+        assert!((f32::from_bits(monitor.rms.load(Ordering::Acquire)) - 0.3535).abs() < 0.001);
+        assert_eq!(monitor.clipped.load(Ordering::Relaxed), 2);
+        assert_eq!(monitor.dropped.load(Ordering::Relaxed), 0);
+        Ok(())
     }
 
     #[test]

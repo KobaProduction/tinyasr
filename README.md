@@ -83,8 +83,9 @@ replacement for Windows global hotkeys/tray/OSD.
 Run `bash scripts/linux-dev.sh verify` to compile/test locally and
 `bash scripts/linux-dev.sh screenshot` for a no-display visual reference.
 The full [Linux development and evidence contract](docs/linux-development.md)
-documents GUI prerequisites, PCM file formats, real pinned model acceptance,
-remaining platform-specific work and the tested/not-tested boundaries.
+documents GUI prerequisites, PCM file formats, the `probe-pulse` one-second
+live-input check (without writing audio), real pinned model acceptance, native
+Settings-preview launch and the tested/not-tested boundaries.
 
 ## Windows installation
 

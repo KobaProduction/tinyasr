@@ -20,8 +20,16 @@ case "${1:-}" in
     mkdir -p "$(dirname "$output")"
     cargo run --manifest-path "$manifest" --locked --offline --quiet -p "$package" -- --render-preview "$output"
     ;;
+  screenshot-settings)
+    output=${2:-rust/target/linux-preview/settings-dark.png}
+    mkdir -p "$(dirname "$output")"
+    cargo run --manifest-path "$manifest" --locked --offline --quiet -p "$package" -- --render-preview-settings "$output"
+    ;;
   probe-tone)
     cargo run --manifest-path "$manifest" --locked --offline --quiet -p "$package" -- --probe-tone
+    ;;
+  probe-pulse)
+    cargo run --manifest-path "$manifest" --locked --offline --quiet -p "$package" -- --probe-pulse
     ;;
   probe-pcm16|transcribe-pcm16)
     test -n "${2:-}" || { echo "Missing raw 16 kHz mono PCM16 file" >&2; exit 2; }
@@ -35,7 +43,7 @@ case "${1:-}" in
     cargo run --manifest-path "$manifest" --locked --offline -p "$package" -- "${@:2}"
     ;;
   *)
-    echo 'Usage: scripts/linux-dev.sh {verify|build|screenshot [PNG]|probe-tone|probe-pcm16 FILE|transcribe-pcm16 FILE|run [GUI_OPTIONS]}' >&2
+    echo 'Usage: scripts/linux-dev.sh {verify|build|screenshot [PNG]|screenshot-settings [PNG]|probe-tone|probe-pulse|probe-pcm16 FILE|transcribe-pcm16 FILE|run [GUI_OPTIONS]}' >&2
     exit 2
     ;;
 esac

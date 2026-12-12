@@ -10,20 +10,47 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::PathBuf,
+    process::{Command, Stdio},
 };
 
 pub fn run(source: &InputSource, transcribe: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let input: Box<dyn Read> = match source {
-        InputSource::Tone => Box::new(ToneSource::default()),
-        InputSource::Pcm(path) => Box::new(File::open(path)?),
-        InputSource::Pulse => return Err("Use the Linux GUI to preview a live microphone".into()),
+    let (input, max_frames): (Box<dyn Read>, Option<u64>) = match source {
+        InputSource::Tone => (Box::new(ToneSource::default()), Some(16_000)),
+        InputSource::Pcm(path) => (Box::new(File::open(path)?), None),
+        InputSource::Pulse => return run_live_input(),
     };
     let application = if transcribe {
         Some(create_application()?)
     } else {
         None
     };
-    let result = analyze(input, matches!(source, InputSource::Tone), application)?;
+    let result = analyze(input, max_frames, application)?;
+    std::io::stdout().write_all(result.as_bytes())?;
+    Ok(())
+}
+
+/// Capture one second from the default PulseAudio/PipeWire source without saving PCM.
+/// # Errors
+/// `parec` is missing, the source cannot be opened, or the stream ends before a frame.
+pub fn run_live_input() -> Result<(), Box<dyn std::error::Error>> {
+    let mut command = Command::new("parec");
+    command.args(["--raw", "--format=s16le", "--rate=16000", "--channels=1"]);
+    if let Some(source) = std::env::var_os("IRIS_PULSE_SOURCE") {
+        command.arg("--device").arg(source);
+    }
+    let mut process = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let Some(output) = process.stdout.take() else {
+        let _ = process.kill();
+        let _ = process.wait();
+        return Err("PulseAudio capture has no PCM output pipe".into());
+    };
+    let result = analyze(Box::new(output), Some(16_000), None);
+    let _ = process.kill();
+    let _ = process.wait();
+    let result = result?;
     std::io::stdout().write_all(result.as_bytes())?;
     Ok(())
 }
@@ -46,7 +73,7 @@ fn create_application() -> Result<SpeechApplication, Box<dyn std::error::Error>>
 
 fn analyze(
     mut input: Box<dyn Read>,
-    tone: bool,
+    max_frames: Option<u64>,
     mut application: Option<SpeechApplication>,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let mut resampler =
@@ -64,12 +91,15 @@ fn analyze(
     let mut clipped = 0_u64;
     let mut raw = [0_u8; 2560];
     loop {
-        let limit = if tone {
-            usize::try_from(16_000_u64.saturating_sub(frames))?.saturating_mul(2)
-        } else {
-            raw.len()
-        };
+        let limit = max_frames.map_or(raw.len(), |maximum| {
+            usize::try_from(maximum.saturating_sub(frames))
+                .unwrap_or(usize::MAX)
+                .saturating_mul(2)
+        });
         let read_limit = limit.min(raw.len());
+        if read_limit == 0 {
+            break;
+        }
         let count = input.read(&mut raw[..read_limit])?;
         if count == 0 {
             break;
@@ -92,7 +122,7 @@ fn analyze(
                 app.dispatch(Intent::Audio { generation, pcm });
             }
         }
-        if tone && frames == 16_000 {
+        if max_frames.is_some_and(|maximum| frames >= maximum) {
             break;
         }
     }
@@ -129,7 +159,7 @@ mod tests {
     #[test]
     fn deterministic_probe_has_half_scale_peak_and_expected_rms()
     -> Result<(), Box<dyn std::error::Error>> {
-        let result = analyze(Box::new(ToneSource::default()), true, None)?;
+        let result = analyze(Box::new(ToneSource::default()), Some(16_000), None)?;
         assert!(result.contains("Peak=0.50000"), "{result}");
         assert!(result.contains("RMS=0.35354"), "{result}");
         assert!(result.contains("Samples=16000"), "{result}");

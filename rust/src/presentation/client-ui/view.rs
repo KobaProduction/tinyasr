@@ -228,6 +228,9 @@ impl SpeechView {
     pub const fn screen(&self) -> Screen {
         self.screen
     }
+    pub const fn set_screen(&mut self, screen: Screen) {
+        self.screen = screen;
+    }
     #[must_use]
     pub const fn locale(&self) -> Locale {
         self.controller.snapshot().settings.locale

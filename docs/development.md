@@ -110,7 +110,7 @@ Linux developer binary и его software screenshots в release manifest не �
 
 The default local gate never opens the microphone or requires model downloads.
 For an explicit local Windows microphone/model test after verified pinned packs
-have been installed, run the two intentionally ignored integration tests. They
+have been installed, run the intentionally ignored integration tests. They
 do not record or upload audio:
 
 ```powershell
@@ -123,6 +123,18 @@ cargo test --manifest-path rust/Cargo.toml --release --locked --offline -p iris-
 The third test checks the actual microphone -> resampler -> model -> ASR
 worker path without saving audio. The tests do **not** prove recognition
 accuracy with speech, capture in an unfocused window, or long dictation.
+
+For an isolated Windows desktop debug run, set `IRIS_DEV_DATA_DIR` to a new
+scratch directory and launch the debug executable:
+
+```powershell
+$env:IRIS_DEV_DATA_DIR = "$env:TEMP\IrisLive-debug-profile"
+cargo run --manifest-path rust/Cargo.toml --target x86_64-pc-windows-msvc -p iris-live-stt-windows --features desktop --bin IrisLive
+```
+
+The override is honored only by debug builds; it never changes the installed
+Stable/Nightly data directories in a release binary. Microphone preview does
+not require an imported ASR model.
 
 ## Windows packaging status
 

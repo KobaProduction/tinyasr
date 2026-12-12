@@ -6,7 +6,7 @@ use iris_live_stt_client_core::ClientHandle;
 use iris_live_stt_client_ui::{PlatformSlot, SpeechView};
 use iris_live_stt_domain::{Owner, Phase, settings::Locale};
 use iris_live_stt_infrastructure::{ModelDirectory, NativeRecognizer, RedbSettingsStore};
-use iris_live_stt_presentation::Controller;
+use iris_live_stt_presentation::{Controller, Screen};
 use std::{
     env, fs,
     io::Write,
@@ -20,6 +20,8 @@ use std::{
 
 pub struct Options {
     pub source: InputSource,
+    pub screen: Screen,
+    pub preview: bool,
     pub screenshot: Option<PathBuf>,
 }
 
@@ -107,6 +109,8 @@ impl LinuxApp {
         repaint: egui::Context,
     ) -> Self {
         let (errors_tx, errors_rx) = mpsc::channel();
+        let mut view = view;
+        view.set_screen(options.screen);
         Self {
             view,
             client,
@@ -115,7 +119,7 @@ impl LinuxApp {
             meter: Arc::new(Meter::default()),
             capture: None,
             capture_asr: false,
-            preview: false,
+            preview: options.preview,
             errors_tx,
             errors_rx,
             message: None,
@@ -132,10 +136,12 @@ impl LinuxApp {
             return;
         };
         let recording = matches!(snapshot.phase, Phase::Capturing(Owner::ActivityLive));
-        if recording {
+        let settings_visible = self.view.screen() == Screen::Settings;
+        if snapshot.phase != Phase::Idle || !settings_visible {
             self.preview = false;
         }
-        let active = recording || (self.preview && snapshot.phase == Phase::Idle);
+        let active =
+            recording || (self.preview && settings_visible && snapshot.phase == Phase::Idle);
         if self.capture.is_some() && (!active || self.capture_asr != recording) {
             self.capture = None;
         }
@@ -201,15 +207,15 @@ impl LinuxApp {
     }
 }
 
-struct LinuxChrome<'a> {
-    client: &'a ClientHandle,
-    models: &'a ModelDirectory,
-    source: &'a mut InputSource,
-    meter: &'a Arc<Meter>,
-    capture: &'a mut Option<Capture>,
-    preview: &'a mut bool,
-    message: &'a mut Option<String>,
-    model_path: &'a mut String,
+pub struct LinuxChrome<'a> {
+    pub client: &'a ClientHandle,
+    pub models: &'a ModelDirectory,
+    pub source: &'a mut InputSource,
+    pub meter: &'a Arc<Meter>,
+    pub capture: &'a mut Option<Capture>,
+    pub preview: &'a mut bool,
+    pub message: &'a mut Option<String>,
+    pub model_path: &'a mut String,
 }
 
 impl LinuxChrome<'_> {
@@ -310,7 +316,7 @@ impl LinuxChrome<'_> {
         }
     }
 
-    fn slot(&mut self, slot: PlatformSlot, ui: &mut egui::Ui) {
+    pub fn slot(&mut self, slot: PlatformSlot, ui: &mut egui::Ui) {
         match slot {
             PlatformSlot::ModelImport => self.model_import(ui),
             PlatformSlot::Microphone => self.microphone(ui),

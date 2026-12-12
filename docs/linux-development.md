@@ -19,10 +19,17 @@ no sound device, ALSA/X11 headers or graphical session.
 bash scripts/linux-dev.sh verify
 bash scripts/linux-dev.sh screenshot rust/target/linux-preview/home-dark.png
 bash scripts/linux-dev.sh run
+
+# Open Settings with meter-only capture and the deterministic test tone
+bash scripts/linux-dev.sh run --settings-preview --demo-tone
+
+# Capture the actual Settings page through the native window renderer
+bash scripts/linux-dev.sh run --settings-preview --demo-tone --screenshot /tmp/iris-live-settings.png
 ```
 
 The `run` mode checks for `DISPLAY` or `WAYLAND_DISPLAY` before attempting a
-window. The native egui/Glow build enables both X11 and Wayland backends. Native
+window. `--settings-preview` starts the meter-only capture immediately and
+opens Settings; it is intended for native UI smoke tests and screenshots. The native egui/Glow build enables both X11 and Wayland backends. Native
 screenshots use eframe's
 post-render framebuffer capture. For automatic screenshot and exit from a real
 X11 session:
@@ -38,7 +45,11 @@ GPU/compositor transparency, DPI behavior, font availability from the desktop,
 or actual user input. Screenshots are tagged as software previews rather than
 native OS acceptance evidence.
 
-A checked-in example is `docs/screenshots/linux-preview-home-dark.png`.
+The headless software previews are checked in as
+`docs/screenshots/linux-preview-home-dark.png` and
+`docs/screenshots/linux-preview-settings-dark.png`. The Settings preview uses
+the actual Linux platform slot and shows the separate microphone-level action;
+these images are deterministic UI references, not native-window screenshots.
 The script does not read or modify a Windows/Android installation.
 
 ## Audio and ASR probes
@@ -59,18 +70,32 @@ end-of-file as a normal end-of-recording, unlike unexpected termination of the
 live system source. In the GUI preview, the final PCM packet's levels remain
 visible until the user clears the preview; during live capture the meter
 updates continuously. An explicit preview displays levels even when passive
-meter display in the persistent settings is disabled.
+meter display in the persistent settings is disabled. The preview is scoped to
+Settings and stops automatically when the user navigates away or starts Live.
 
 Commands that do not need a display, microphone, GPU or privileged access:
 
 ```sh
 bash scripts/linux-dev.sh probe-tone
+bash scripts/linux-dev.sh probe-pulse
 bash scripts/linux-dev.sh probe-pcm16 /path/to/recording.pcm16
 ```
 
 Expected reference for a 1-second deterministic 1 kHz tone: Peak approximately
 `0.50000` and RMS approximately `0.35354`, no clipped samples. The probe
 outputs actual samples processed and verifies silence produces zero values.
+`probe-pulse` reads one second from the default PulseAudio/PipeWire source (or
+`IRIS_PULSE_SOURCE` when explicitly set), then closes the capture process. It
+streams directly through memory; no microphone samples are written to disk.
+On WSLg, `IRIS_PULSE_SOURCE=RDPSource` selects the Windows-host microphone
+forwarded through the WSLg PulseAudio server. The same source override applies
+to the GUI preview. WSLg also supplies native X11/Wayland display variables, so
+it can be used for native window screenshots without a separate Linux VM:
+
+```sh
+IRIS_PULSE_SOURCE=RDPSource bash scripts/linux-dev.sh probe-pulse
+IRIS_PULSE_SOURCE=RDPSource bash scripts/linux-dev.sh run --settings-preview --screenshot /tmp/iris-live-settings.png
+```
 No speech content is retained by these commands.
 
 For **real tinyasr** decoding with the original pinned TZF3 EN/RU/UK pack and

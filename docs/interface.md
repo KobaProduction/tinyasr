@@ -68,9 +68,14 @@ light/dark neutral design system, without changing dictation semantics.
 The About page owns the on-demand program updater. The Models page owns both
 local file import and user-requested verified downloads of additional models
 from the pinned upstream tinyasr revision. Settings owns audio selection and
-Peak/RMS diagnostics. Peak is the instantaneous maximum amplitude; RMS is
-the average signal level, not a toggle. They are only live during capture
-and must not appear to be continuously measuring while the mic is closed.
+Peak/RMS diagnostics. Peak is the instantaneous maximum amplitude; RMS is the
+root-mean-square signal level. The existing **Show Peak/RMS diagnostics**
+preference controls the passive meter during ASR capture. A separate **Preview
+input levels** button starts a meter-only WASAPI stream without starting ASR or
+touching the transcript; it shows numeric Peak/RMS values and bars, and stops
+when toggled off, when Dictation starts, or when the user leaves Settings. It
+remains available even when passive meter display is disabled. A closed
+microphone never shows stale live levels.
 
 ## Linux developer preview and screenshot ownership
 

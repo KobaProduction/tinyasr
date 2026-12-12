@@ -101,8 +101,12 @@ impl Capture {
         let mut child = None;
         let reader: Box<dyn Read + Send> = match &request.source {
             InputSource::Pulse => {
-                let mut process = Command::new("parec")
-                    .args(["--raw", "--format=s16le", "--rate=16000", "--channels=1"])
+                let mut command = Command::new("parec");
+                command.args(["--raw", "--format=s16le", "--rate=16000", "--channels=1"]);
+                if let Some(source) = std::env::var_os("IRIS_PULSE_SOURCE") {
+                    command.arg("--device").arg(source);
+                }
+                let mut process = command
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()

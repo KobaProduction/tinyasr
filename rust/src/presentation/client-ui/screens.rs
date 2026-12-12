@@ -246,9 +246,9 @@ pub fn settings(
                 },
             )
             .on_hover_text(if locale == Locale::Russian {
-                "Peak — максимальная амплитуда, RMS — средний уровень сигнала. Значения меняются только во время записи."
+                "Peak — максимальная амплитуда, RMS — среднеквадратичный уровень. Для проверки без диктовки используйте кнопку «Проверить уровни микрофона» выше."
             } else {
-                "Peak is the maximum amplitude; RMS is the average signal level. Both update only during recording."
+                "Peak is the maximum amplitude; RMS is the root-mean-square level. Use Preview input levels above to test without dictation."
             })
             .changed()
         {

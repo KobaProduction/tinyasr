@@ -19,7 +19,7 @@ use iris_live_stt_domain::{Owner, Phase};
 use iris_live_stt_infrastructure::{
     DecoderActivity, ModelDirectory, NativeRecognizer, RedbSettingsStore,
 };
-use iris_live_stt_presentation::Controller;
+use iris_live_stt_presentation::{Controller, Screen};
 use iris_live_stt_windows_installer::{InstalledIdentity, META, load};
 use std::{
     collections::VecDeque,
@@ -85,6 +85,12 @@ pub fn run(background: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn app_data_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    // Debug desktop runs can use an isolated profile without touching the
+    // installed Stable/Nightly settings or model directory.
+    #[cfg(debug_assertions)]
+    if let Some(path) = env::var_os("IRIS_DEV_DATA_DIR") {
+        return Ok(PathBuf::from(path));
+    }
     let root = env::var_os("LOCALAPPDATA").ok_or("Windows LOCALAPPDATA is not configured")?;
     let binary = env::current_exe()?;
     let directory = binary
@@ -156,6 +162,9 @@ struct DesktopApp {
     window: WindowLifecycle,
     microphone_name: String,
     monitor: Arc<CaptureMonitor>,
+    preview_input: bool,
+    capture_feed_asr: bool,
+    microphone_error: Option<String>,
     voice_metrics: VoiceTelemetry,
     model_activity: Arc<DecoderActivity>,
     model_dir: ModelDirectory,
@@ -219,6 +228,9 @@ impl DesktopApp {
             microphone_name: MicStream::default_device_name()
                 .unwrap_or_else(|problem| format!("Unavailable ({problem})")),
             monitor: Arc::new(CaptureMonitor::default()),
+            preview_input: false,
+            capture_feed_asr: false,
+            microphone_error: None,
             voice_metrics: VoiceTelemetry::default(),
             model_activity,
             model_dir,
@@ -253,6 +265,7 @@ impl DesktopApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayAction::Exit => {
+                    self.preview_input = false;
                     self.window.exit_requested = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -269,11 +282,12 @@ impl DesktopApp {
         }
     }
 
-    fn keep_resident(&self, ctx: &egui::Context) {
+    fn keep_resident(&mut self, ctx: &egui::Context) {
         if ctx.input(|input| input.viewport().close_requested()) && !self.window.exit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             // Hiding the UI cannot leave an Activity-owned microphone running.
+            self.preview_input = false;
             let _ = self.client.send(Intent::Backgrounded(Owner::ActivityLive));
         }
     }
@@ -520,35 +534,57 @@ impl DesktopApp {
         };
         self.generation
             .store(snapshot.transcript.generation(), Ordering::Release);
-        let active = !self.session_transition.pending_stop
+        let recognition = self.recognition_capture_active(snapshot.phase);
+        let settings_visible = self.view.screen() == Screen::Settings;
+        if snapshot.phase != Phase::Idle || !settings_visible {
+            self.preview_input = false;
+        }
+        let preview = self.preview_input && settings_visible && snapshot.phase == Phase::Idle;
+        let active = recognition || preview;
+        if self.capture.is_some() && (!active || self.capture_feed_asr != recognition) {
+            self.capture = None;
+            self.capture_feed_asr = false;
+            self.monitor.clear_levels();
+        }
+        if active && self.capture.is_none() {
+            self.start_capture(recognition);
+        }
+        self.process_capture_errors();
+    }
+
+    fn recognition_capture_active(&self, phase: Phase) -> bool {
+        !self.session_transition.pending_stop
             && !self.session_transition.pause_pending
             && !self.starting.stop_after_start
             && matches!(
-                snapshot.phase,
+                phase,
                 Phase::Capturing(Owner::ActivityLive | Owner::VoiceKeyboard)
-            );
-        match (active, self.capture.is_some()) {
-            (true, false) => self.start_capture(),
-            (false, true) => {
-                self.capture = None;
-                self.monitor.clear_levels();
-            }
-            _ => {}
-        }
+            )
+    }
+
+    fn process_capture_errors(&mut self) {
         while let Ok(error) = self.errors.try_recv() {
+            let recognition = self.capture_feed_asr;
             self.capture = None;
+            self.capture_feed_asr = false;
             self.monitor.clear_levels();
-            let _ = self.client.send(Intent::CaptureFailed(error));
+            if recognition {
+                let _ = self.client.send(Intent::CaptureFailed(error));
+            } else {
+                self.preview_input = false;
+                self.microphone_error = Some(error);
+            }
         }
     }
 
-    fn start_capture(&mut self) {
+    fn start_capture(&mut self, feed_asr: bool) {
         let context = self.repaint.clone();
         let wake = Arc::new(move || context.request_repaint());
         let selected = self
             .client
             .snapshot()
             .and_then(|state| state.settings.microphone_device);
+        self.monitor.reset();
         match MicStream::open(
             self.client.clone(),
             self.generation.clone(),
@@ -556,10 +592,21 @@ impl DesktopApp {
             wake,
             self.monitor.clone(),
             selected.as_deref(),
+            feed_asr,
         ) {
-            Ok(mic) => self.capture = Some(mic),
+            Ok(mic) => {
+                self.capture = Some(mic);
+                self.capture_feed_asr = feed_asr;
+                self.microphone_error = None;
+            }
             Err(problem) => {
-                let _ = self.client.send(Intent::CaptureFailed(problem));
+                self.capture_feed_asr = false;
+                if feed_asr {
+                    let _ = self.client.send(Intent::CaptureFailed(problem));
+                } else {
+                    self.preview_input = false;
+                    self.microphone_error = Some(problem);
+                }
             }
         }
     }
@@ -801,7 +848,10 @@ impl eframe::App for DesktopApp {
             microphone_name: &self.microphone_name,
             monitor: &self.monitor,
             source: self.capture.as_ref().map(MicStream::source),
-            capturing: self.capture.is_some(),
+            capturing: self.capture_feed_asr,
+            preview_input: &mut self.preview_input,
+            previewing: self.capture.is_some() && !self.capture_feed_asr,
+            microphone_error: &mut self.microphone_error,
             updater: &mut self.updater,
             downloads: &mut self.downloads,
         };
@@ -815,6 +865,8 @@ impl eframe::App for DesktopApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.capture = None;
+        self.capture_feed_asr = false;
+        self.preview_input = false;
         self.monitor.clear_levels();
         self.view.close();
     }

@@ -1,55 +1,91 @@
 //! Deterministic software rendering of the actual shared egui paint meshes.
 //! Works on headless Linux hosts without X11, Wayland, a GPU or a microphone.
+use crate::{
+    desktop::LinuxChrome,
+    input::{Capture, InputSource, Meter},
+};
 use eframe::egui::{self, epaint};
 use iris_live_stt_application::{
-    ClientSession, Intent, Notifier, RequestId, Snapshot, SubmitError,
+    PortError, SettingsPort, SpeechApplication, SpeechEvent, SpeechPort,
 };
+use iris_live_stt_client_core::ClientHandle;
 use iris_live_stt_client_ui::SpeechView;
 use iris_live_stt_domain::{
-    Phase,
+    language::{LanguageSelection, LanguageTag},
     settings::{Appearance, Settings},
-    transcript::Transcript,
 };
-use iris_live_stt_presentation::Controller;
+use iris_live_stt_infrastructure::ModelDirectory;
+use iris_live_stt_presentation::{Controller, Screen};
 use num_traits::ToPrimitive;
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-struct PreviewSession(Snapshot);
-impl ClientSession for PreviewSession {
-    fn snapshot(&self) -> Option<Snapshot> {
-        Some(self.0.clone())
+fn preview_client() -> Result<ClientHandle, Box<dyn std::error::Error>> {
+    struct SilentSpeech;
+    impl SpeechPort for SilentSpeech {
+        fn models(&self) -> Result<Vec<iris_live_stt_application::ModelDescriptor>, PortError> {
+            Ok(Vec::new())
+        }
+        fn languages(&self, _: &str) -> Result<Vec<LanguageTag>, PortError> {
+            Ok(Vec::new())
+        }
+        fn start(&mut self, _: &str, _: &LanguageSelection) -> Result<(), PortError> {
+            Ok(())
+        }
+        fn push(&mut self, _: &[f32]) -> Result<Vec<SpeechEvent>, PortError> {
+            Ok(Vec::new())
+        }
+        fn finish(&mut self) -> Result<Vec<SpeechEvent>, PortError> {
+            Ok(Vec::new())
+        }
+        fn clear_segment(&mut self) -> Result<(), PortError> {
+            Ok(())
+        }
     }
-    fn send(&self, _: Intent) -> Result<RequestId, SubmitError> {
-        Err(SubmitError::Stopped)
+    struct MemorySettings;
+    impl SettingsPort for MemorySettings {
+        fn load(&self) -> Result<Settings, PortError> {
+            Ok(Settings {
+                appearance: Appearance::Dark,
+                ..Settings::default()
+            })
+        }
+        fn save(&mut self, _: &Settings) -> Result<(), PortError> {
+            Ok(())
+        }
     }
-    fn subscribe(&self, _: Notifier) -> Result<u64, SubmitError> {
-        Ok(1)
-    }
-    fn unsubscribe(&self, _: u64) {}
-    fn shutdown(&self) {}
+    let application = SpeechApplication::new(Box::new(SilentSpeech), Box::new(MemorySettings))
+        .map_err(|error| error.detail)?;
+    Ok(ClientHandle::spawn(application)?)
 }
 
 /// Capture the shared UI through egui's actual tessellator and software rasterization.
 /// # Errors
 /// Invalid dimensions, text renderer, PNG encoder, or file permissions.
-pub fn capture(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+pub fn capture(path: &Path, screen: Screen) -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = (850_usize, 670_usize);
     let context = egui::Context::default();
-    let snapshot = Snapshot {
-        revision: 1,
-        phase: Phase::Idle,
-        selected_model: None,
-        models: Vec::new(),
-        transcript: Transcript::default(),
-        settings: Settings {
-            appearance: Appearance::Dark,
-            ..Settings::default()
-        },
-        last_error: None,
-    };
-    let controller = Controller::new(Box::new(PreviewSession(snapshot)), Arc::new(|| {}))
+    let client = preview_client()?;
+    let controller = Controller::new(Box::new(client.clone()), Arc::new(|| {}))
         .map_err(|error| format!("preview controller: {error:?}"))?;
     let mut view = SpeechView::new(&context, controller);
+    view.set_screen(screen);
+    let models = ModelDirectory::new(std::env::temp_dir().join("iris-live-preview-models"));
+    let mut source = InputSource::Pulse;
+    let meter = Arc::new(Meter::default());
+    let mut capture: Option<Capture> = None;
+    let mut preview = false;
+    let mut message = None;
+    let mut model_path = String::new();
+    let mut chrome = LinuxChrome {
+        client: &client,
+        models: &models,
+        source: &mut source,
+        meter: &meter,
+        capture: &mut capture,
+        preview: &mut preview,
+        message: &mut message,
+        model_path: &mut model_path,
+    };
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -60,7 +96,7 @@ pub fn capture(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut output = context.run_ui(raw, |ui| {
         ui.painter()
             .rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
-        view.ui(ui);
+        view.ui_with(ui, &mut |slot, content| chrome.slot(slot, content));
     });
     let meshes = context.tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point);
     let textures_result = read_textures(&output.textures_delta);
@@ -265,10 +301,24 @@ fn blend(target: &mut [u8], rgba: [f32; 4]) {
 #[cfg(test)]
 mod tests {
     use super::capture;
+    use iris_live_stt_presentation::Screen;
     #[test]
     fn captures_real_egui_paint_to_png_without_display() -> Result<(), Box<dyn std::error::Error>> {
         let path = std::env::temp_dir().join(format!("iris-ui-{}.png", std::process::id()));
-        capture(&path)?;
+        capture(&path, Screen::Home)?;
+        let image = image::open(&path)?.to_rgba8();
+        assert_eq!(image.dimensions(), (850, 670));
+        assert!(image.pixels().any(|pixel| pixel[0] > 45));
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn captures_settings_with_live_preview_control_without_audio_hardware()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path =
+            std::env::temp_dir().join(format!("iris-settings-ui-{}.png", std::process::id()));
+        capture(&path, Screen::Settings)?;
         let image = image::open(&path)?.to_rgba8();
         assert_eq!(image.dimensions(), (850, 670));
         assert!(image.pixels().any(|pixel| pixel[0] > 45));

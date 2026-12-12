@@ -101,7 +101,9 @@ own tests. The command queue is bounded with a reserved urgent stop slot;
 revisions and event notifications replace repeated UI polling.
 
 The Windows desktop is an `eframe::App` with a WASAPI/CPAL microphone and
-local settings/models. The native x64 MSVC release build and GUI smoke test
+local settings/models. Settings now provides a meter-only microphone preview
+that reuses the WASAPI -> production resampler path but does not dispatch PCM
+to ASR; it is scoped to the Settings page and requires no selected model. The native x64 MSVC release build and GUI smoke test
 passed on KOBA-LAPTOP. A separate live WASAPI test received real audio samples
 without retaining their content; pinned tinyasr **TZF3** EN/RU/UK and Silero
 VAD loaded and decoded a silent PCM frame. The full local
