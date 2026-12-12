@@ -552,7 +552,7 @@ impl DesktopApp {
         self.process_capture_errors();
     }
 
-    fn recognition_capture_active(&self, phase: Phase) -> bool {
+    const fn recognition_capture_active(&self, phase: Phase) -> bool {
         !self.session_transition.pending_stop
             && !self.session_transition.pause_pending
             && !self.starting.stop_after_start

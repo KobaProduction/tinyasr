@@ -186,7 +186,7 @@ impl DesktopChrome<'_> {
         }
         let level = f32::from_bits(self.monitor.peak.load(Ordering::Acquire));
         let rms = f32::from_bits(self.monitor.rms.load(Ordering::Acquire));
-        self.render_levels(ui, level, rms);
+        Self::render_levels(ui, level, rms);
     }
 
     fn capture_warnings(&self, ui: &mut egui::Ui) {
@@ -200,7 +200,7 @@ impl DesktopChrome<'_> {
         }
     }
 
-    fn render_levels(&self, ui: &mut egui::Ui, level: f32, rms: f32) {
+    fn render_levels(ui: &mut egui::Ui, level: f32, rms: f32) {
         ui.label(format!("Peak {level:.3} · RMS {rms:.3}"));
         if ui.available_width() < 360.0 {
             // Fixed-width meter rows must not force narrow viewports wider.
